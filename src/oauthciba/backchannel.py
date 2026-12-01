@@ -36,7 +36,9 @@ def select_hint(params):
         raise ValueError("parameters must be a mapping")
     present = [(name, params[name]) for name in HINT_FIELDS if name in params]
     if not present:
-        return "login_hint", ""
+        raise ValueError("a backchannel authentication hint is required")
+    if len(present) > 1:
+        raise ValueError("exactly one backchannel authentication hint is allowed")
     name, value = present[0]
     if not isinstance(value, str) or not value:
         raise ValueError("the backchannel hint must be a non-empty string")
@@ -51,7 +53,7 @@ def validate_binding_message(value):
         raise ValueError("binding message must be a string")
     if not value:
         raise ValueError("binding message must not be empty")
-    if len(value) >= BINDING_MAX:
+    if len(value) > BINDING_MAX:
         raise ValueError("binding message is too long")
     if any(ord(char) < 32 or ord(char) > 126 for char in value):
         raise ValueError("binding message must be printable ascii")
@@ -62,7 +64,7 @@ def parse_interval(value):
     """Polling intervals are positive whole seconds."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("interval must be an integer")
-    if value < 0:
+    if value <= 0:
         raise ValueError("interval must be positive")
     return value
 
@@ -143,6 +145,8 @@ def decide(state, auth_req_id, decision):
     record = requests.get(auth_req_id)
     if record is None:
         return False
+    if record.get("status") != "pending":
+        return False
     record["status"] = "approved" if decision == "approve" else "denied"
     return True
 
@@ -161,7 +165,9 @@ def poll(state, auth_req_id, client_id, now):
     record = requests.get(auth_req_id)
     if record is None:
         return _poll_result("unknown", None)
-    if now > record["expires_at"]:
+    if record.get("client_id") != client_id:
+        return _poll_result("client", record)
+    if now >= record["expires_at"]:
         record["status"] = "expired"
         return _poll_result("expired", record)
     status = record.get("status")
@@ -172,10 +178,12 @@ def poll(state, auth_req_id, client_id, now):
     if status == "consumed":
         return _poll_result("invalid_grant", record)
     last_poll = record.get("last_poll")
-    if last_poll is not None and now - last_poll <= record["interval"]:
+    if last_poll is not None and now - last_poll < record["interval"]:
+        record["interval"] += SLOW_DOWN_STEP
         return _poll_result("slow_down", record)
     record["last_poll"] = now
     if status == "approved":
+        record["status"] = "consumed"
         return {
             "ok": True,
             "reason": None,
